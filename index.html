@@ -8,6 +8,19 @@
     <meta name="theme-color" content="#7ec8f5" />
     <meta name="description" content="SkyPass — Glass Fountain Plaza, glossy Pass Cards, and three mini-games." />
     <title>SkyPass</title>
+    <script>
+      // Forward the GitHub Pages link to the live online SkyPass backend.
+      // When the backend gets a permanent URL, change ONLINE_URL here and push.
+      // Append ?guest=1 to this Pages URL to play the offline guest copy instead.
+      (function () {
+        const ONLINE_URL = "https://balloon-fraser-gifts-commander.trycloudflare.com";
+        const params = new URLSearchParams(location.search);
+        if (params.has("guest") || params.has("local")) return;
+        const target = new URL(ONLINE_URL);
+        params.forEach((value, key) => target.searchParams.set(key, value));
+        location.replace(target.toString());
+      })();
+    </script>
     <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
     <script type="module" crossorigin src="./assets/index-Cogywclv.js"></script>
     <link rel="stylesheet" crossorigin href="./assets/index-BjOsjPZp.css">

@@ -8,7 +8,9 @@ Play online at https://andytheds3dsfan.github.io/SkyPass/
 
 This is the built/static version of SkyPass saved from the original Grok Build hosting. The original editable source files were not available, so this repository contains the compiled site (HTML, JS, CSS, icons and audio).
 
-The game runs from GitHub Pages with local saves and guest mode. Features that depended on the Grok Build backend (online plaza / live multiplayer / Discord sign-in) require a server and will not work on static GitHub Pages.
+`index.html` forwards visitors to the live online backend (set by `ONLINE_URL` in the redirect script) so Discord sign-in, the Online Plaza, friends, live minigame rooms and cloud saves work. Add `?guest=1` to the GitHub Pages URL to play the static guest copy with local saves instead.
+
+The replacement backend lives in the `skybot/skypass-backend` folder on this PC; see its README for Discord app setup and hosting. When the backend moves to a permanent URL, change `ONLINE_URL` in `index.html` and commit.
 
 ## Running locally
 
