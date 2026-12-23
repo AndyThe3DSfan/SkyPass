@@ -13,7 +13,7 @@
       // When the backend gets a permanent URL, change ONLINE_URL here and push.
       // Append ?guest=1 to this Pages URL to play the offline guest copy instead.
       (function () {
-        const ONLINE_URL = "https://balloon-fraser-gifts-commander.trycloudflare.com";
+        const ONLINE_URL = "https://skypass.fly.dev";
         const params = new URLSearchParams(location.search);
         if (params.has("guest") || params.has("local")) return;
         const target = new URL(ONLINE_URL);
@@ -24,14 +24,14 @@
     <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
     <script type="module" crossorigin src="./assets/index-Cogywclv.js"></script>
     <link rel="stylesheet" crossorigin href="./assets/index-BjOsjPZp.css">
+    <meta property="og:site_name" content="SkyPass" />
+    <meta property="og:title" content="SkyPass" />
+    <meta property="og:description" content="SkyPass — Glass Fountain Plaza, glossy Pass Cards, and three mini-games." />
+    <meta property="og:image" content="https://andythe3dsfan.github.io/SkyPass/favicon.svg" />
+    <meta property="og:image:alt" content="SkyPass" />
+    <meta name="twitter:card" content="summary" />
   </head>
-  <meta property="og:site_name" content="Grok Build">
-<meta property="og:image" content="https://skypass.apps.grok.bot/__cursor/preview-card.png?v=wwB8VYfmUFMZGTOotnvEaz">
-<meta property="og:image:type" content="image/png">
-<meta property="og:image:width" content="1200">
-<meta property="og:image:height" content="630">
-<meta property="og:image:alt" content="Skypass">
-<meta name="twitter:card" content="summary_large_image"><body>
+  <body>
     <div id="app"></div>
   </body>
 </html>
