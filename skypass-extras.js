@@ -49,6 +49,7 @@
     rankTab: 'overall',
     albumTab: 'buddies',
     lastStats: { passed: 0, scores: '', wins: '', chatSeen: 0 },
+    fullEventKey: '',
     hudAdded: false,
     toastTimer: null
   };
@@ -105,16 +106,20 @@
     return !!tab && tab.dataset.plaza === 'online';
   }
 
-  /* ---------- Coin rewards ---------- */
+  function isGuestUser() {
+    var c = core();
+    return !!(c && c.isGuest && c.isGuest());
+  }
+
+  /* ---------- Coin rewards (Discord sign-in only; guests never get coins) ---------- */
   function awardCoins(base, reason) {
     var c = core(), st = c && c.getState && c.getState();
-    if (!st) return;
+    if (!st || isGuestUser()) return false;
     var mult = state.event === 'party' && isLivePlaza() ? 2 : 1;
     var amount = Math.max(1, Math.round(base * mult));
     st.playCoins = Math.max(0, Math.min(9999, (Number(st.playCoins) || 0) + amount));
     try {
-      if (c.isGuest && c.isGuest()) { if (c.saveLocal) c.saveLocal(st); }
-      else if (c.saveRemote) { c.saveRemote(st).catch(function () {}); }
+      if (c.saveRemote) c.saveRemote(st).catch(function () {});
     } catch (e) {}
     var pill = document.getElementById('coin-pill');
     if (pill) {
@@ -122,6 +127,7 @@
       if (!isNaN(n)) pill.textContent = pill.textContent.replace(String(n), String(Math.min(9999, n + amount)));
     }
     toast('+' + amount + ' Play Coins' + (mult > 1 ? ' (Party Time 2×!)' : '') + (reason ? ' — ' + reason : ''));
+    return true;
   }
 
   /* ---------- Event schedule ---------- */
@@ -140,17 +146,30 @@
     return { type: 'gap', event: null, next: 'party', left: 300 };
   }
   function applyEvents(phase) {
+    var prevEvent = state.event;
+    var cycle = Math.floor((Date.now() - state.epoch) / (30 * 60000));
     state.event = phase.event;
     state.nextEvent = phase.next;
     state.secondsLeft = phase.left;
 
     var banner = document.getElementById('sp-event-banner');
     var live = isLivePlaza();
+    var guest = isGuestUser();
     var def = phase.event ? EVENT_DEFS[phase.event] : null;
     var nextDef = EVENT_DEFS[phase.next];
+
+    // 15 Play Coins for finishing a full event in the Live Plaza (Discord sign-in only).
+    if (prevEvent && !phase.event && state.fullEventKey === prevEvent + ':' + cycle && live && !guest) {
+      awardCoins(15, EVENT_DEFS[prevEvent].name + ' completed');
+    }
+    if (def && live) state.fullEventKey = phase.event + ':' + cycle;
+    if (!def) state.fullEventKey = '';
+
     if (banner) {
+      var detail = def ? def.detail : '';
+      if (def && guest && phase.event === 'party') detail = 'sign in for 2× Play Coins';
       var label = def
-        ? def.icon + ' ' + def.name + ' is ACTIVE — ' + def.detail + ' • ' + fmtTime(phase.left) + ' left'
+        ? def.icon + ' ' + def.name + ' is ACTIVE — ' + detail + ' • ' + fmtTime(phase.left) + ' left'
         : '⏱ ' + nextDef.name + ' in ' + fmtTime(phase.left) + (phase.left <= 60 ? ' — get ready!' : '');
       if (!live) label += ' — join the Live Plaza to participate!';
       banner.querySelector('.sp-banner-text').textContent = label;
@@ -162,7 +181,6 @@
     }
 
     // Notify everyone (including players outside the Live Plaza) with the event name/theme.
-    var cycle = Math.floor((Date.now() - state.epoch) / (30 * 60000));
     var key = (def ? 'start:' + phase.event : 'gap:' + phase.next) + ':' + cycle;
     if (key !== state.lastAnnounced) {
       state.lastAnnounced = key;
@@ -191,8 +209,8 @@
       document.body.classList.toggle(cls, activeCls === cls);
     });
     var c = core();
-    if (c && c.setEffects) c.setEffects(live && phase.event === 'speed' ? 1.8 : 1,
-                                       live && phase.event === 'speed' ? 1.6 : 1);
+    if (c && c.setEffects) c.setEffects(live && phase.event === 'speed' ? 5 : 1,
+                                       live && phase.event === 'speed' ? 2 : 1);
 
     var musicKey = live && def ? def.music : (live ? 'live' : 'plaza');
     if (c && c.music && musicKey !== state.lastMusic) {
@@ -288,10 +306,12 @@
     var wins = JSON.stringify(st.wins || {});
     var changed = false;
     if (state.lastStats.passed && passed > state.lastStats.passed && !d.quests.swap) {
-      d.quests.swap = true; changed = true; awardCoins(3, 'Daily Quest: Swap a Pass');
+      d.quests.swap = true; changed = true;
+      if (!isGuestUser()) awardCoins(3, 'Daily Quest: Swap a Pass');
     }
     if (state.lastStats.scores && (scores !== state.lastStats.scores || wins !== state.lastStats.wins) && !d.quests.game) {
-      d.quests.game = true; changed = true; awardCoins(3, 'Daily Quest: Play a game');
+      d.quests.game = true; changed = true;
+      if (!isGuestUser()) awardCoins(3, 'Daily Quest: Play a game');
     }
     if (changed) saveExtras(d);
     state.lastStats.passed = passed;
@@ -303,11 +323,13 @@
     var d = daily();
     var bonus = Math.min(10, (d.streak || 1) * 2);
     var q = d.quests || {};
-    return '<div class="sp-section"><h3>☀️ Daily Check-In — Day ' + (d.streak || 1) + ' streak</h3>' +
+    var guest = isGuestUser();
+    return (guest ? '<div class="sp-section"><p class="sp-muted">Guest mode: you can join every event and play everything, but Play Coins (check-in, quests, event rewards, 2× Party Time) require Discord sign-in.</p></div>' : '') +
+      '<div class="sp-section"><h3>☀️ Daily Check-In — Day ' + (d.streak || 1) + ' streak</h3>' +
       '<p class="sp-muted">Claim once each day for Play Coins' + (state.event === 'party' ? ' — Party Time doubles it!' : '') + '.</p>' +
       '<div class="sp-row"><span><strong>Daily Signal bonus</strong><br><span class="sp-muted">+' + (5 + bonus) + ' base coins (5 + ' + bonus + ' streak)</span></span>' +
-      '<button class="sp-btn sp-gold" id="sp-claim-daily"' + (d.claimed ? ' disabled' : '') + '>' +
-      (d.claimed ? '✅ Claimed' : 'Claim +' + (5 + bonus)) + '</button></div></div>' +
+      '<button class="sp-btn sp-gold" id="sp-claim-daily"' + (d.claimed || guest ? ' disabled' : '') + '>' +
+      (guest ? 'Sign in for coins' : (d.claimed ? '✅ Claimed' : 'Claim +' + (5 + bonus))) + '</button></div></div>' +
       '<div class="sp-section"><h3>Daily Quests (reset every day)</h3>' +
       '<div class="sp-row"><span>🔄 Swap a Pass Card <span class="sp-muted">+3 coins</span></span><span>' + (q.swap ? '✅ Done' : '0 / 1') + '</span></div>' +
       '<div class="sp-row"><span>🎮 Play any minigame <span class="sp-muted">+3 coins</span></span><span>' + (q.game ? '✅ Done' : '0 / 1') + '</span></div>' +
@@ -414,7 +436,7 @@
     var claim = body.querySelector('#sp-claim-daily');
     if (claim) claim.onclick = function () {
       var d = daily();
-      if (d.claimed) return;
+      if (d.claimed || isGuestUser()) return;
       d.claimed = true; saveExtras(d);
       awardCoins(5 + Math.min(10, (d.streak || 1) * 2), 'Daily Signal');
       renderModal();
