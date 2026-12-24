@@ -4,7 +4,6 @@
   'use strict';
 
   var EXTRAS_KEY = 'skypass-extras-v1';
-  var MLG_ID = 'H4FbRfeOl-8';
   var EVENTS_URL = '/api/events/state';
   var RANKINGS_URL = '/api/rankings';
   var GAME_TABS = [
@@ -42,6 +41,7 @@
     nextEvent: 'party',
     secondsLeft: 0,
     lastAnnounced: '',
+    cdToastDone: false,
     lastMusic: '',
     rankings: null,
     rankingsAt: 0,
@@ -50,8 +50,10 @@
     albumTab: 'buddies',
     lastStats: { passed: 0, scores: '', wins: '', chatSeen: 0 },
     fullEventKey: '',
-    hudAdded: false,
-    toastTimer: null
+    toastTimer: null,
+    ownerIds: null,        // { discordId: 1 } from /api/rankings
+    ownerNames: null,      // { lowercaseName: 1 } owners currently in the plaza
+    syncPlayers: null      // last /api/plaza/sync players snapshot
   };
 
   function core() { return window.__SP_CORE || null; }
@@ -96,6 +98,10 @@
     clearTimeout(state.toastTimer);
     state.toastTimer = setTimeout(function () { el.classList.remove('sp-show'); }, 3200);
   }
+  function plazaActive() {
+    var screen = document.getElementById('plaza-screen');
+    return !!(screen && screen.classList.contains('active'));
+  }
   function isLivePlaza() {
     var c = core();
     if (c && typeof c.getPlaza === 'function') {
@@ -111,10 +117,37 @@
     return !!(c && c.isGuest && c.isGuest());
   }
 
-  /* ---------- Coin rewards (Discord sign-in only; guests never get coins) ---------- */
-  function awardCoins(base, reason) {
+  /* ---------- Coin rewards (Discord sign-in only; guests never get coins) ----------
+     onceKey makes an award one-shot forever: the same key is never paid twice,
+     no matter how often the page reloads or the trigger re-fires. */
+  function pruneAwarded(d) {
+    var aw = d.awarded || {};
+    var keys = Object.keys(aw);
+    if (keys.length <= 240) return;
+    var keep = {};
+    var today = todayUTC();
+    var cyc = Math.floor((Date.now() - state.epoch) / (30 * 60000));
+    keys.forEach(function (k) {
+      if (k.indexOf('evt:') === 0) {
+        var c = Number(k.split(':')[2]);
+        if (cyc - c < 4) keep[k] = 1;
+      } else if (k.indexOf(today) !== -1) {
+        keep[k] = 1;
+      }
+    });
+    d.awarded = keep;
+  }
+  function awardCoins(base, reason, onceKey) {
     var c = core(), st = c && c.getState && c.getState();
     if (!st || isGuestUser()) return false;
+    if (onceKey) {
+      var d0 = loadExtras();
+      d0.awarded = d0.awarded || {};
+      if (d0.awarded[onceKey]) return false;   // already given — never again
+      d0.awarded[onceKey] = 1;
+      pruneAwarded(d0);
+      saveExtras(d0);
+    }
     var mult = state.event === 'party' && isLivePlaza() ? 2 : 1;
     var amount = Math.max(1, Math.round(base * mult));
     st.playCoins = Math.max(0, Math.min(9999, (Number(st.playCoins) || 0) + amount));
@@ -153,6 +186,7 @@
     state.secondsLeft = phase.left;
 
     var banner = document.getElementById('sp-event-banner');
+    var plazaOn = plazaActive();
     var live = isLivePlaza();
     var guest = isGuestUser();
     var def = phase.event ? EVENT_DEFS[phase.event] : null;
@@ -160,7 +194,7 @@
 
     // 15 Play Coins for finishing a full event in the Live Plaza (Discord sign-in only).
     if (prevEvent && !phase.event && state.fullEventKey === prevEvent + ':' + cycle && live && !guest) {
-      awardCoins(15, EVENT_DEFS[prevEvent].name + ' completed');
+      awardCoins(15, EVENT_DEFS[prevEvent].name + ' completed', 'evt:' + prevEvent + ':' + cycle);
     }
     if (def && live) state.fullEventKey = phase.event + ':' + cycle;
     if (!def) state.fullEventKey = '';
@@ -170,65 +204,61 @@
       if (def && guest && phase.event === 'party') detail = 'sign in for 2× Play Coins';
       var label = def
         ? def.icon + ' ' + def.name + ' is ACTIVE — ' + detail + ' • ' + fmtTime(phase.left) + ' left'
-        : '⏱ ' + nextDef.name + ' in ' + fmtTime(phase.left) + (phase.left <= 60 ? ' — get ready!' : '');
-      if (!live) label += ' — join the Live Plaza to participate!';
+        : '⏱ ' + nextDef.name + ' in ' + fmtTime(phase.left);
       banner.querySelector('.sp-banner-text').textContent = label;
       banner.classList.remove('sp-theme-party', 'sp-theme-speed', 'sp-theme-mlg');
       var themeKey = def ? phase.event : (phase.left <= 60 ? phase.next : null);
       if (themeKey) banner.classList.add('sp-theme-' + themeKey);
-      banner.style.display = document.getElementById('signin-screen') &&
-        document.getElementById('signin-screen').classList.contains('active') ? 'none' : 'flex';
+      // Event clocks live in the plaza only — never over menus or sign-in.
+      //  * regular plaza: only the final 15-second countdown
+      //  * Live Plaza: the active event + gap countdown, but never the last 15s timer
+      var show = false;
+      if (plazaOn) {
+        if (def) show = live;
+        else if (live) show = phase.left > 15;
+        else show = phase.left <= 15;
+      }
+      banner.style.display = show ? 'flex' : 'none';
     }
 
-    // Notify everyone (including players outside the Live Plaza) with the event name/theme.
     var key = (def ? 'start:' + phase.event : 'gap:' + phase.next) + ':' + cycle;
     if (key !== state.lastAnnounced) {
       state.lastAnnounced = key;
-      state.warnedCycle = '';
-      state.lastCountdownSec = 0;
-      if (def) toast(def.icon + ' ' + def.name + ' is active! ' + (live ? '' : 'Join the Live Plaza to participate!'), phase.event);
+      state.cdToastDone = false;
+      // Event-start toast: Live Plaza only (plaza chat + Discord cover the rest).
+      if (def && live && plazaOn) toast(def.icon + ' ' + def.name + ' is active! ' + def.detail, phase.event);
     }
-    if (!def && phase.left <= 60 && phase.left > 15) {
-      var warnKey = phase.next + ':' + cycle;
-      if (state.warnedCycle !== warnKey) {
-        state.warnedCycle = warnKey;
-        var soon = EVENT_DEFS[phase.next];
-        toast(soon.icon + ' ' + soon.name + ' starts in 1 minute — ' + soon.detail +
-          '! Join the Live Plaza to participate!', phase.next);
-      }
-    }
-    if (!def && phase.left <= 15 && phase.left > 0 && phase.left !== state.lastCountdownSec) {
-      state.lastCountdownSec = phase.left;
+    // One single 15-second countdown toast, regular plaza only — no per-second spam,
+    // no 1-minute warning, nothing at all in the Live Plaza.
+    if (!def && !live && plazaOn && phase.left <= 15 && phase.left > 0 && !state.cdToastDone) {
+      state.cdToastDone = true;
       var cd = EVENT_DEFS[phase.next];
-      toast('⏱ ' + cd.icon + ' ' + cd.name + ' in ' + phase.left + 's — join the Live Plaza to participate!', phase.next);
+      toast('⏱ ' + cd.icon + ' ' + cd.name + ' in ' + phase.left + ' seconds!', phase.next);
     }
 
-    // Event visuals, music, speed and timers apply ONLY inside the Live/Online Plaza.
+    // Event visuals apply ONLY inside the plaza; music/effects are only managed
+    // while the plaza screen is up so a minigame's own track is never overridden.
     var activeCls = live && def ? def.cls : '';
     ['sp-party', 'sp-speed', 'sp-mlg'].forEach(function (cls) {
       document.body.classList.toggle(cls, activeCls === cls);
     });
     var c = core();
-    if (c && c.setEffects) c.setEffects(live && phase.event === 'speed' ? 5 : 1,
-                                       live && phase.event === 'speed' ? 2 : 1);
-
-    var musicKey = live && def ? def.music : (live ? 'live' : 'plaza');
-    if (c && c.music && musicKey !== state.lastMusic) {
-      state.lastMusic = musicKey;
-      try { c.music(musicKey); } catch (e) {}
+    if (c && c.setEffects) {
+      if (plazaOn) c.setEffects(live && phase.event === 'speed' ? 5 : 1,
+                                live && phase.event === 'speed' ? 2 : 1);
+      else c.setEffects(1, 1);
     }
-    var canvas = document.getElementById('plaza-canvas');
-    if (canvas) canvas.dataset.environment = live && phase.event === 'mlg' ? 'mlg-360-arena' : (live ? 'live' : '');
 
-    var video = document.getElementById('sp-mlg-video');
-    if (video && live && phase.event === 'mlg') {
-      var want = 'https://www.youtube.com/embed/' + MLG_ID +
-        '?autoplay=1&loop=1&playlist=' + MLG_ID + '&mute=1&playsinline=1&controls=0&rel=0&modestbranding=1';
-      if (video.dataset.src !== want) { video.dataset.src = want; video.innerHTML = '<iframe src="' + want +
-        '" title="MLG 360 Noscope" allow="autoplay; encrypted-media" allowfullscreen></iframe>'; }
-    } else if (video && video.innerHTML) {
-      video.innerHTML = '';
-      delete video.dataset.src;
+    if (!plazaOn) {
+      state.lastMusic = '';   // re-assert the right track on return to the plaza
+    } else {
+      var musicKey = live && def ? def.music : (live ? 'live' : 'plaza');
+      if (c && c.music && musicKey !== state.lastMusic) {
+        state.lastMusic = musicKey;
+        try { c.music(musicKey); } catch (e) {}
+      }
+      var canvas = document.getElementById('plaza-canvas');
+      if (canvas) canvas.dataset.environment = live && phase.event === 'mlg' ? 'mlg-360-arena' : (live ? 'live' : '');
     }
   }
   function pollEvents() {
@@ -240,12 +270,88 @@
       })
       .catch(function () { applyEvents(computePhase(Date.now())); });
   }
+
+  /* ---------- Owner hammer (Discord role "The Sky Owner") ---------- */
+  function setOwners(list) {
+    if (!Array.isArray(list)) return;
+    var ids = {};
+    list.forEach(function (id) { if (id) ids[String(id)] = 1; });
+    state.ownerIds = ids;
+    rebuildOwnerNames();
+  }
+  function rebuildOwnerNames() {
+    var names = {};
+    var ids = state.ownerIds;
+    if (ids && Object.keys(ids).length && state.syncPlayers) {
+      state.syncPlayers.forEach(function (p) {
+        if (p && p.discordId && ids[String(p.discordId)]) {
+          var n = String(p.name || '').trim().toLowerCase();
+          if (n) names[n] = 1;
+        }
+      });
+    }
+    state.ownerNames = names;
+  }
+  function isOwnerName(name) {
+    if (!name || !state.ownerIds || !Object.keys(state.ownerIds).length) return false;
+    var n = String(name).replace(/\s*🔨\s*$/, '').trim().toLowerCase();
+    if (!n) return false;
+    if (state.ownerNames && state.ownerNames[n]) return true;
+    // the local player: profile id is the Discord id when signed in
+    var st = core() && core.getState && core.getState();
+    if (st && st.profile && state.ownerIds[String(st.profile.id || '')] &&
+        String(st.profile.name || '').trim().toLowerCase() === n) return true;
+    return false;
+  }
+  function ownerMark(id) {
+    if (id && state.ownerIds && state.ownerIds[String(id)]) return ' 🔨';
+    return '';
+  }
+  function hammerSpan() {
+    var s = document.createElement('span');
+    s.className = 'sp-hammer';
+    s.textContent = ' 🔨';
+    return s;
+  }
+  function applyHammers() {
+    if (!state.ownerIds || !Object.keys(state.ownerIds).length) return;
+    // Plaza name-pills (the game rewrites textContent every frame — re-append instantly)
+    var layer = document.getElementById('tag-layer');
+    if (layer) {
+      layer.querySelectorAll('[data-tag]').forEach(function (pill) {
+        var has = pill.querySelector('.sp-hammer');
+        if (isOwnerName(pill.textContent)) { if (!has) pill.appendChild(hammerSpan()); }
+        else if (has) has.remove();
+      });
+    }
+    // Plaza chat rows: <p><b>Name</b> text</p>
+    var log = document.getElementById('plaza-chat-log');
+    if (log) {
+      log.querySelectorAll('p > b').forEach(function (b) {
+        var has = b.querySelector('.sp-hammer');
+        if (isOwnerName(b.textContent)) { if (!has) b.appendChild(hammerSpan()); }
+        else if (has) has.remove();
+      });
+    }
+  }
+  function attachHammerObservers() {
+    if (state.hammerObserved) return;
+    var layer = document.getElementById('tag-layer');
+    var log = document.getElementById('plaza-chat-log');
+    if (!layer || !log) return;
+    state.hammerObserved = true;
+    var obs = new MutationObserver(function () { applyHammers(); });
+    obs.observe(layer, { childList: true, subtree: true, characterData: true });
+    obs.observe(log, { childList: true, subtree: true });
+  }
+
   /* ---------- Rankings & rarity ---------- */
   function pollRankings() {
     return fetch(RANKINGS_URL, { cache: 'no-store' })
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (d) {
         if (d && d.games) { state.rankings = d; state.rankingsAt = Date.now(); }
+        if (d) setOwners(d.owners);
         return d;
       })
       .catch(function () { return null; });
@@ -307,11 +413,11 @@
     var changed = false;
     if (state.lastStats.passed && passed > state.lastStats.passed && !d.quests.swap) {
       d.quests.swap = true; changed = true;
-      if (!isGuestUser()) awardCoins(3, 'Daily Quest: Swap a Pass');
+      if (!isGuestUser()) awardCoins(3, 'Daily Quest: Swap a Pass', 'q:swap:' + todayUTC());
     }
     if (state.lastStats.scores && (scores !== state.lastStats.scores || wins !== state.lastStats.wins) && !d.quests.game) {
       d.quests.game = true; changed = true;
-      if (!isGuestUser()) awardCoins(3, 'Daily Quest: Play a game');
+      if (!isGuestUser()) awardCoins(3, 'Daily Quest: Play a game', 'q:game:' + todayUTC());
     }
     if (changed) saveExtras(d);
     state.lastStats.passed = passed;
@@ -338,8 +444,9 @@
       '<p class="sp-muted">' + esc(bannerText()) + ' — events happen in the Online Plaza only.</p></div>';
   }
   function bannerText() {
-    if (state.event) return EVENT_DEFS[state.event].icon + ' ' + EVENT_DEFS[state.event].name + ' is ACTIVE (' + fmtTime(state.secondsLeft) + ' left)';
-    return EVENT_DEFS[state.nextEvent].name + ' in ' + fmtTime(state.secondsLeft);
+    // No ticking clock inside menus — names only.
+    if (state.event) return EVENT_DEFS[state.event].icon + ' ' + EVENT_DEFS[state.event].name + ' is happening now';
+    return 'Next up: ' + EVENT_DEFS[state.nextEvent].icon + ' ' + EVENT_DEFS[state.nextEvent].name;
   }
 
   /* ---------- Album ---------- */
@@ -349,8 +456,9 @@
     var me = myStats();
     var byName = {};
     overallList().forEach(function (e) { var p = enrichPlayer(e); byName[p.name.toLowerCase()] = p; });
+    var myId = st && st.profile && st.profile.id;
     var html = '<div class="sp-section"><h3>Your Pass Card Rarity</h3>' +
-      '<div class="sp-row"><span>' + esc((st && st.profile && st.profile.name) || 'You') + '<br><span class="sp-muted">Met ' +
+      '<div class="sp-row"><span>' + esc((st && st.profile && st.profile.name) || 'You') + ownerMark(myId) + '<br><span class="sp-muted">Met ' +
       me.social + ' people • Game skill ' + me.skill + ' pts • Rating ' + me.rating + '</span></span>' + tierBadge(me.tier) + '</div>' +
       '<p class="sp-muted">Rarity combines how many people you have passed and how good you are across all games.</p></div>';
     html += '<div class="sp-tabs">' +
@@ -364,7 +472,7 @@
           var p = byName[String(b.name || '').toLowerCase()];
           var tier = p ? p.tier : tierFor(Math.round(me.rating * 0.45 + ((b.piece && b.piece.index) || 0) * 12));
           var social = p ? p.social : '—', skill = p ? p.skill : '—';
-          html += '<div class="sp-pass">' + tierBadge(tier) + '<div class="sp-name">' + esc(b.name) + '</div>' +
+          html += '<div class="sp-pass">' + tierBadge(tier) + '<div class="sp-name">' + esc(b.name) + ownerMark(b.id) + '</div>' +
             '<div class="sp-meta">Met ' + social + ' people • Skill ' + skill + '</div>' +
             '<div class="sp-meta">' + esc(b.greeting || '') + '</div></div>';
         });
@@ -377,7 +485,7 @@
         html += '<div class="sp-grid">';
         list.forEach(function (e) {
           var p = enrichPlayer(e);
-          html += '<div class="sp-pass">' + tierBadge(p.tier) + '<div class="sp-name">' + esc(p.name) + '</div>' +
+          html += '<div class="sp-pass">' + tierBadge(p.tier) + '<div class="sp-name">' + esc(p.name) + ownerMark(p.id) + '</div>' +
             '<div class="sp-meta">Met ' + p.social + ' people • Skill ' + p.skill + '</div>' +
             '<div class="sp-meta">Rating ' + p.rating + '</div></div>';
         });
@@ -404,7 +512,7 @@
       rows.slice(0, 50).forEach(function (e, i) {
         var p = enrichPlayer(e);
         var score = e.score != null ? e.score : (e.total != null ? e.total : p.skill);
-        html += '<tr><td>' + (i + 1) + '</td><td><strong>' + esc(p.name) + '</strong></td><td>' + esc(score) +
+        html += '<tr><td>' + (i + 1) + '</td><td><strong>' + esc(p.name) + ownerMark(p.id) + '</strong></td><td>' + esc(score) +
           '</td><td>' + esc(e.wins != null ? e.wins : '—') + '</td><td>' + esc(p.social) + '</td><td>' + tierBadge(p.tier) + '</td></tr>';
       });
       html += '</tbody></table>';
@@ -438,7 +546,7 @@
       var d = daily();
       if (d.claimed || isGuestUser()) return;
       d.claimed = true; saveExtras(d);
-      awardCoins(5 + Math.min(10, (d.streak || 1) * 2), 'Daily Signal');
+      awardCoins(5 + Math.min(10, (d.streak || 1) * 2), 'Daily Signal', 'daily:' + todayUTC());
       renderModal();
     };
     var refresh = body.querySelector('#sp-refresh-ranks');
@@ -459,13 +567,24 @@
       var d = daily();
       if (!d.quests.chat) {
         d.quests.chat = true; saveExtras(d);
-        awardCoins(2, 'Daily Quest: Say hi');
+        awardCoins(2, 'Daily Quest: Say hi', 'q:chat:' + todayUTC());
       }
+    }
+    if (url.indexOf('/api/plaza/sync') !== -1) {
+      return origFetch.apply(this, arguments).then(function (r) {
+        if (r.ok) r.clone().json().then(function (j) {
+          if (j && Array.isArray(j.players)) { state.syncPlayers = j.players; rebuildOwnerNames(); }
+        }).catch(function () {});
+        return r;
+      });
     }
     if (url.indexOf(EVENTS_URL) !== -1 || url.indexOf(RANKINGS_URL) !== -1) {
       return origFetch.apply(this, arguments).then(function (r) {
         if (r.ok && url.indexOf(RANKINGS_URL) !== -1) {
-          r.clone().json().then(function (j) { if (j && j.games) { state.rankings = j; state.rankingsAt = Date.now(); } }).catch(function () {});
+          r.clone().json().then(function (j) {
+            if (j && j.games) { state.rankings = j; state.rankingsAt = Date.now(); }
+            if (j) setOwners(j.owners);
+          }).catch(function () {});
         }
         return r;
       });
@@ -488,7 +607,6 @@
         p.style.animationDuration = (3 + (i % 4) * 0.6) + 's';
         fx.appendChild(p);
       }
-      var video = document.createElement('div'); video.id = 'sp-mlg-video'; document.body.appendChild(video);
       var toastEl = document.createElement('div'); toastEl.id = 'sp-toast'; toastEl.className = 'sp-toast'; document.body.appendChild(toastEl);
       var modal = document.createElement('div'); modal.id = 'sp-modal';
       modal.innerHTML = '<div class="sp-card"><div class="sp-card-head"><h2 id="sp-modal-title">SkyPass</h2>' +
@@ -504,18 +622,25 @@
         b.onclick = function () { state.modalTab = b.dataset.spTab; renderModal(); };
       });
     }
-    var hud = document.getElementById('plaza-hud');
-    if (hud && !state.hudAdded) {
-      state.hudAdded = true;
-      var row = document.createElement('div'); row.className = 'sp-hud-row';
-      row.innerHTML = '<button class="sp-hud-btn" data-sp-open="daily" type="button">☀️ Daily</button>' +
-        '<button class="sp-hud-btn" data-sp-open="album" type="button">🃏 Album</button>' +
-        '<button class="sp-hud-btn" data-sp-open="ranks" type="button">🏆 Ranks</button>';
-      hud.appendChild(row);
-      row.querySelectorAll('[data-sp-open]').forEach(function (b) {
-        b.onclick = function () { openModal(b.dataset.spOpen); };
-      });
+    // HUD buttons live inside the top-left #plaza-switch pill: always visible in the
+    // plaza, away from the coin/mute pills at top-right and the event banner.
+    var row = document.getElementById('sp-hud-row');
+    var mount = document.getElementById('plaza-switch') || document.getElementById('plaza-hud');
+    if (mount) {
+      if (!row) {
+        row = document.createElement('div'); row.id = 'sp-hud-row'; row.className = 'sp-hud-row';
+        row.innerHTML = '<button class="sp-hud-btn" data-sp-open="daily" type="button">☀️ Daily</button>' +
+          '<button class="sp-hud-btn" data-sp-open="album" type="button">🃏 Album</button>' +
+          '<button class="sp-hud-btn" data-sp-open="ranks" type="button">🏆 Ranks</button>';
+        mount.appendChild(row);
+        row.querySelectorAll('[data-sp-open]').forEach(function (b) {
+          b.onclick = function () { openModal(b.dataset.spOpen); };
+        });
+      } else if (row.parentNode !== mount) {
+        mount.appendChild(row);
+      }
     }
+    attachHammerObservers();
   }
 
   function init() {
@@ -530,6 +655,7 @@
       ensureDOM();
       questProgress();
       applyEvents(computePhase(Date.now()));
+      applyHammers();
     }, 1000);
     setInterval(function () {
       renderModal();
